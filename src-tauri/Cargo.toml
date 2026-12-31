@@ -1,0 +1,19 @@
+[package]
+name = "tallysum"
+version = "0.1.0"
+edition = "2021"
+description = "Save checksums of a folder and check it later, on this or another machine"
+license = "MIT"
+repository = "https://github.com/zeet2020/tallysum"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+blake3 = { version = "1.8", features = ["rayon"] }
+sha2 = "0.11"
+rayon = "1"
+walkdir = "3"

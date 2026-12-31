@@ -1,0 +1,135 @@
+# To release: set `version` in src-tauri/Cargo.toml, run `cargo check` there, commit, then
+#   git tag v0.1.0 && git push origin main v0.1.0
+# and publish the draft release this creates.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The AppImage needs the glibc of this system or newer, so do not use ubuntu-latest.
+          - { name: linux, os: ubuntu-24.04, bundle: appimage }
+          - { name: windows, os: windows-latest, bundle: nsis }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' src-tauri/Cargo.toml | head -1)
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in src-tauri/Cargo.toml"
+            exit 1
+          fi
+
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev patchelf xdg-utils xvfb xdotool
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            src-tauri/target
+          key: ${{ matrix.os }}-${{ hashFiles('src-tauri/Cargo.lock') }}
+
+      - name: Test
+        working-directory: src-tauri
+        run: cargo test --release --locked --features tauri/custom-protocol
+
+      - name: Build
+        env:
+          NO_STRIP: "true" # linuxdeploy's own strip is too old for current libraries
+          APPIMAGE_EXTRACT_AND_RUN: "1" # runners have no FUSE
+        run: |
+          rm -rf src-tauri/target/release/bundle out
+          npx --yes @tauri-apps/cli@2.13.1 build --bundles ${{ matrix.bundle }} -- --locked
+          mkdir out
+          if [ "$RUNNER_OS" = Linux ]; then
+            cp src-tauri/target/release/bundle/appimage/*.AppImage out/
+            cp src-tauri/target/release/tallysum "out/TallySum_${VERSION}_linux_amd64"
+          else
+            cp src-tauri/target/release/bundle/nsis/*-setup.exe out/
+            cp src-tauri/target/release/tallysum.exe "out/TallySum_${VERSION}_x64-portable.exe"
+          fi
+          ls -l out
+
+      - name: Check that the Linux files open a window
+        if: runner.os == 'Linux'
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          for app in out/*; do
+            echo "$app"
+            timeout 60 xvfb-run -a bash -c '"$0" & until xdotool search --name "^TallySum$"; do sleep 1; done; kill $!' "$app"
+          done
+
+      - name: Check that the Windows files open a window
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Start-Process -Wait (Get-Item out/*-setup.exe) /S
+          foreach ($exe in (Get-Item out/*-portable.exe), (Get-Item "$env:LOCALAPPDATA/TallySum/tallysum.exe")) {
+            $app = Start-Process $exe -PassThru
+            $ok = $false
+            foreach ($i in 1..40) {
+              Start-Sleep 1
+              $app.Refresh()
+              $webview = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($app.Id) AND Name='msedgewebview2.exe'"
+              if ($app.MainWindowTitle -eq 'TallySum' -and $webview) { $ok = $true; break }
+            }
+            "$exe opened: $ok (title '$($app.MainWindowTitle)')"
+            Stop-Process -Id $app.Id -ErrorAction SilentlyContinue
+            if (-not $ok) { exit 1 }
+          }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: out/*
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: out
+          merge-multiple: true
+      - name: Create a draft release
+        working-directory: out
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ../third-party-licenses.sh > ../THIRD-PARTY-LICENSES.txt
+          mv ../THIRD-PARTY-LICENSES.txt .
+          sha256sum -- * > "../TallySum_${GITHUB_REF_NAME#v}.sha256"
+          mv ../*.sha256 .
+          gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" --draft --generate-notes --title "TallySum ${GITHUB_REF_NAME#v}"

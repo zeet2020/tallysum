@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>TallySum</title>
+<link rel="stylesheet" href="style.css">
+<script src="main.js" defer></script>
+</head>
+<body>
+<nav role="tablist" aria-label="Mode">
+  <button type="button" role="tab" id="generate-tab" aria-controls="generate" aria-selected="true">Generate</button>
+  <button type="button" role="tab" id="validate-tab" aria-controls="validate" aria-selected="false" tabindex="-1">Validate</button>
+  <small id="version"></small>
+</nav>
+
+<section role="tabpanel" id="generate" aria-labelledby="generate-tab">
+  <form>
+    <label for="generate-target">File or folder</label>
+    <div class="picker">
+      <input id="generate-target" name="target" type="text" placeholder="/path/to/file-or-folder" autocomplete="off" spellcheck="false" autofocus>
+      <button type="button" data-pick="file">File…</button>
+      <button type="button" data-pick="folder">Folder…</button>
+    </div>
+    <div class="options">
+      <div>
+      <label><input type="radio" name="algo" value="blake3" checked> BLAKE3 <small>fastest</small></label>
+      <label><input type="radio" name="algo" value="sha256"> SHA-256 <small>for sha256sum</small></label>
+      <label><input type="checkbox" name="hdd"> Spinning disk</label>
+      </div>
+      <button class="primary">Run</button>
+    </div>
+  </form>
+  <p class="hint">Pick a file or folder and press Run to list its checksums. Then save them at the bottom.</p>
+</section>
+
+<section role="tabpanel" id="validate" aria-labelledby="validate-tab" hidden>
+  <form>
+    <label for="validate-target">File or folder</label>
+    <div class="picker">
+      <input id="validate-target" name="target" type="text" placeholder="/path/to/file-or-folder" autocomplete="off" spellcheck="false">
+      <button type="button" data-pick="file">File…</button>
+      <button type="button" data-pick="folder">Folder…</button>
+    </div>
+    <label for="validate-manifest">Checksum file</label>
+    <div class="picker">
+      <input id="validate-manifest" name="manifest" type="text" placeholder="/path/to/saved.b3 or .sha256" autocomplete="off" spellcheck="false">
+      <button type="button" data-pick="manifest">Choose file…</button>
+    </div>
+    <div class="options">
+      <div>
+      <label><input type="checkbox" name="hdd"> Spinning disk</label>
+      </div>
+      <button class="primary">Run</button>
+    </div>
+  </form>
+  <p class="hint">Pick a file or folder and its checksum file, then press Run to see what differs.</p>
+</section>
+
+<!-- Added to both tabs, below the form. -->
+<template id="output">
+  <main>
+    <section class="busy" hidden>
+      <strong class="percent"></strong>
+      <progress aria-label="Progress"></progress>
+      <button type="button" class="cancel">Cancel</button>
+      <p class="status"></p>
+    </section>
+    <div class="verdict" role="status"></div>
+    <div class="lists"></div>
+  </main>
+  <footer hidden>
+    <p role="status"></p>
+    <button type="button" class="save"></button>
+  </footer>
+</template>
+</body>
+</html>
