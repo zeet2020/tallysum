@@ -72,7 +72,7 @@ jobs:
             cp src-tauri/target/release/tallysum "out/TallySum_${VERSION}_linux_amd64"
           else
             cp src-tauri/target/release/bundle/nsis/*-setup.exe out/
-            cp src-tauri/target/release/tallysum.exe "out/TallySum_${VERSION}_x64-portable.exe"
+            cp src-tauri/target/release/tallysum.exe "out/TallySum_${VERSION}_windows_amd64.exe"
           fi
           ls -l out
 
@@ -91,7 +91,7 @@ jobs:
         shell: pwsh
         run: |
           Start-Process -Wait (Get-Item out/*-setup.exe) /S
-          foreach ($exe in (Get-Item out/*-portable.exe), (Get-Item "$env:LOCALAPPDATA/TallySum/tallysum.exe")) {
+          foreach ($exe in (Get-Item out/*_windows_amd64.exe), (Get-Item "$env:LOCALAPPDATA/TallySum/tallysum.exe")) {
             $app = Start-Process $exe -PassThru
             $ok = $false
             foreach ($i in 1..40) {

@@ -7,11 +7,11 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize, Serializer};
 use sha2::Digest;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    sync::{atomic::{AtomicBool, AtomicU64, Ordering::Relaxed}, Mutex},
     time::Instant,
 };
 
@@ -20,11 +20,21 @@ type Hash = [u8; 32];
 /// From this size on, BLAKE3 hashes one file at a time using every core.
 const BIG: u64 = 64 << 20;
 
-/// Checksum lines sent to the UI. The saved file or report always has all of them.
+/// A checksum file is read into memory. Enough for about 7 million files with long paths,
+/// while a video picked by mistake is refused before it fills the memory.
+const MAX_MANIFEST: u64 = 1 << 30;
+
+/// Lines of each list sent to the UI, which cannot draw millions. Saved files are never cut.
 const PREVIEW: usize = 2000;
 
-fn preview<S: Serializer>(lines: &[String], s: S) -> Result<S::Ok, S::Error> {
-    lines[..lines.len().min(PREVIEW)].serialize(s)
+#[derive(Serialize)]
+struct Preview<'a, T> {
+    total: usize,
+    lines: &'a [T],
+}
+
+fn preview<T: Serialize, S: Serializer>(lines: &[T], s: S) -> Result<S::Ok, S::Error> {
+    Preview { total: lines.len(), lines: &lines[..lines.len().min(PREVIEW)] }.serialize(s)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -43,7 +53,7 @@ impl Algo {
     }
 }
 
-/// Progress counters and cancel flag, shared with the UI.
+/// Progress counters and cancel flag of one run, shared with the UI.
 #[derive(Default)]
 pub struct Job {
     cancel: AtomicBool,
@@ -51,27 +61,29 @@ pub struct Job {
     files_total: AtomicU64,
     bytes: AtomicU64,
     bytes_total: AtomicU64,
+    /// Files being read right now, to name the one a disk is stuck on.
+    reading: Mutex<BTreeSet<String>>,
 }
 
 impl Job {
-    fn reset(&self) {
-        self.cancel.store(false, Relaxed);
-        for n in [&self.files, &self.files_total, &self.bytes, &self.bytes_total] {
-            n.store(0, Relaxed);
-        }
-    }
     pub fn cancel(&self) {
         self.cancel.store(true, Relaxed);
     }
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Relaxed)
+    }
+    pub fn reading(&self) -> Vec<String> {
+        self.reading.lock().unwrap().iter().cloned().collect()
+    }
     fn stop_if_cancelled(&self) -> Result<(), String> {
-        if self.cancel.load(Relaxed) { Err("Cancelled".into()) } else { Ok(()) }
+        if self.cancelled() { Err("Cancelled".into()) } else { Ok(()) }
     }
     pub fn snapshot(&self) -> [u64; 4] {
         [&self.files, &self.files_total, &self.bytes, &self.bytes_total].map(|n| n.load(Relaxed))
     }
 }
 
-/// (path, reason) for everything that could not be read.
+/// (path, reason) for everything that could not be read. The picked folder itself is `.`.
 type Errors = Vec<(String, String)>;
 
 /// Checksums from one run, kept until the user saves them.
@@ -89,6 +101,7 @@ pub struct Hashed {
     files: usize,
     preview: Vec<String>,
     bytes: u64,
+    #[serde(serialize_with = "preview")]
     errors: Errors,
     skipped: usize,
     secs: f64,
@@ -101,11 +114,16 @@ pub struct Report {
     /// `hex  path` of each file that is fine.
     #[serde(serialize_with = "preview")]
     matched: Vec<String>,
+    #[serde(serialize_with = "preview")]
     changed: Vec<String>,
+    #[serde(serialize_with = "preview")]
     missing: Vec<String>,
+    #[serde(serialize_with = "preview")]
     new: Vec<String>,
     /// (old path, new path)
+    #[serde(serialize_with = "preview")]
     moved: Vec<(String, String)>,
+    #[serde(serialize_with = "preview")]
     errors: Errors,
     skipped: usize,
     bytes: u64,
@@ -133,8 +151,14 @@ fn relative(root: &Path, path: &Path) -> Option<String> {
     Some(parts?.join("/"))
 }
 
+/// walkdir's own text is only "i/o error for operation", without the cause.
+fn reason(e: &walkdir::Error) -> String {
+    e.io_error().map_or_else(|| e.to_string(), |io| io.to_string())
+}
+
 /// `root` and `exclude` must be canonical. `exclude` is the checksum file itself.
 fn scan(root: &Path, exclude: Option<&Path>, job: &Job) -> Result<Scan, String> {
+    let start = Instant::now();
     let mut s = Scan::default();
     for item in walkdir::WalkDir::new(root) {
         job.stop_if_cancelled()?;
@@ -142,8 +166,8 @@ fn scan(root: &Path, exclude: Option<&Path>, job: &Job) -> Result<Scan, String> 
             Ok(e) => e,
             Err(e) => {
                 let p = e.path().unwrap_or(root);
-                let name = relative(root, p).unwrap_or_else(|| p.to_string_lossy().into_owned());
-                s.errors.push((name, e.to_string()));
+                let name = if p == root { ".".into() } else { relative(root, p).unwrap_or_else(|| p.to_string_lossy().into_owned()) };
+                s.errors.push((name, reason(&e)));
                 continue;
             }
         };
@@ -162,10 +186,14 @@ fn scan(root: &Path, exclude: Option<&Path>, job: &Job) -> Result<Scan, String> 
         }
         match entry.metadata() {
             Ok(m) => s.files.push(Entry { path: rel, size: m.len() }),
-            Err(e) => s.errors.push((rel, e.to_string())),
+            Err(e) => s.errors.push((rel, reason(&e))),
         }
     }
     s.files.sort_by(|a, b| a.path.cmp(&b.path));
+    for (path, e) in &s.errors {
+        log::warn!("cannot read {path:?}: {e}");
+    }
+    log::debug!("listed {root:?} in {:?}: {} files, {} links or special files, {} unreadable", start.elapsed(), s.files.len(), s.skipped.len(), s.errors.len());
     Ok(s)
 }
 
@@ -205,7 +233,7 @@ fn hash_file(path: &Path, size: u64, algo: Algo, job: &Job) -> io::Result<Hash> 
         Algo::Sha256 => Hasher::Sha256(sha2::Sha256::new()),
     };
     loop {
-        if job.cancel.load(Relaxed) {
+        if job.cancelled() {
             return Err(io::Error::other("cancelled"));
         }
         let n = match file.read(&mut buf) {
@@ -231,18 +259,31 @@ fn hash_file(path: &Path, size: u64, algo: Algo, job: &Job) -> io::Result<Hash> 
 fn hash_all<'a>(root: &Path, files: &[&'a Entry], algo: Algo, threads: usize, job: &Job) -> Result<HashMap<&'a str, io::Result<Hash>>, String> {
     job.files_total.store(files.len() as u64, Relaxed);
     job.bytes_total.store(files.iter().map(|f| f.size).sum(), Relaxed);
+    let start = Instant::now();
     let one = |f: &&'a Entry| {
+        // After a cancel every file still waiting comes through here. Those are not worth a line.
+        if !job.cancelled() {
+            log::trace!("reading {:?}, {} bytes", f.path, f.size);
+        }
+        job.reading.lock().unwrap().insert(f.path.clone());
         let hash = hash_file(&root.join(&f.path), f.size, algo, job);
+        job.reading.lock().unwrap().remove(&f.path);
+        match &hash {
+            Err(e) if !job.cancelled() => log::warn!("cannot read {:?}: {e}", f.path),
+            _ => {}
+        }
         job.files.fetch_add(1, Relaxed);
         (f.path.as_str(), hash)
     };
     let (big, small): (Vec<&Entry>, Vec<&Entry>) = files.iter().partition(|f| algo == Algo::Blake3 && f.size >= BIG);
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(|e| e.to_string())?;
+    log::debug!("hashing {} small and {} big files, {} bytes, on {} threads", small.len(), big.len(), job.bytes_total.load(Relaxed), pool.current_num_threads());
     let done = pool.install(|| {
         let mut done: HashMap<_, _> = small.par_iter().with_max_len(1).map(one).collect();
         done.extend(big.iter().map(one));
         done
     });
+    log::debug!("read {} bytes in {:?}", job.bytes.load(Relaxed), start.elapsed());
     job.stop_if_cancelled()?;
     Ok(done)
 }
@@ -323,7 +364,8 @@ fn parse_line(line: &str, untagged: Algo) -> Option<(Algo, String, Hash)> {
 fn parse(text: &str, untagged: Algo) -> Result<(Algo, BTreeMap<String, Hash>), String> {
     let mut algo = None;
     let mut entries = BTreeMap::new();
-    for (i, line) in text.lines().enumerate() {
+    // Some Windows editors put a byte order mark at the start.
+    for (i, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -342,7 +384,6 @@ fn parse(text: &str, untagged: Algo) -> Result<(Algo, BTreeMap<String, Hash>), S
 // ---------- operations ----------
 
 pub fn hash(target: &Path, algo: Algo, threads: usize, job: &Job) -> Result<(Hashed, Hashes), String> {
-    job.reset();
     let start = Instant::now();
     let (root, file) = resolve(target)?;
     let single = file.is_some();
@@ -362,6 +403,7 @@ pub fn hash(target: &Path, algo: Algo, threads: usize, job: &Job) -> Result<(Has
     }
     if entries.is_empty() {
         return Err(match scan.errors.first() {
+            Some((path, e)) if path == "." => format!("Could not read {}: {e}", target.display()),
             Some((path, e)) => format!("Could not read {path}: {e}"),
             None => "There are no files in this folder".into(),
         });
@@ -375,6 +417,7 @@ pub fn hash(target: &Path, algo: Algo, threads: usize, job: &Job) -> Result<(Has
         skipped: scan.skipped.len(),
         secs: start.elapsed().as_secs_f64(),
     };
+    log::info!("generate: {} checksums, {} unreadable, {} skipped, {} bytes in {:.1} s", info.files, info.errors.len(), info.skipped, info.bytes, info.secs);
     Ok((info, Hashes { root, single, algo, entries }))
 }
 
@@ -395,11 +438,17 @@ impl Hashes {
 }
 
 impl Report {
+    pub fn summary(&self) -> String {
+        format!(
+            "{} matched, {} changed, {} missing, {} new, {} moved, {} unreadable",
+            self.ok, self.changed.len(), self.missing.len(), self.new.len(), self.moved.len(), self.errors.len(),
+        )
+    }
+
     pub fn to_text(&self, target: &Path, manifest: &Path) -> String {
         let mut text = format!(
-            "TallySum report\nChecked: {}\nAgainst: {} ({})\n\n{} matched, {} changed, {} missing, {} new, {} moved, {} unreadable\n\n",
-            target.display(), manifest.display(), self.algo,
-            self.ok, self.changed.len(), self.missing.len(), self.new.len(), self.moved.len(), self.errors.len(),
+            "TallySum report\nChecked: {}\nAgainst: {} ({})\n\n{}\n\n",
+            target.display(), manifest.display(), self.algo, self.summary(),
         );
         let mut add = |kind: &str, line: &str| text += &format!("{kind:<11}{}\n", escape(line));
         self.changed.iter().for_each(|p| add("CHANGED", p));
@@ -417,37 +466,57 @@ pub fn write_atomic(out: &Path, data: &[u8]) -> Result<(), String> {
     let mut tmp = out.as_os_str().to_owned();
     tmp.push(format!(".partial-{}", std::process::id()));
     let fail = |e: io::Error| format!("Could not write {}: {e}", out.display());
-    let mut file = File::options().write(true).create_new(true).open(&tmp).map_err(fail)?;
-    let result = file.write_all(data).and_then(|_| file.sync_all()).and_then(|_| fs::rename(&tmp, out));
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
+    let created = File::options().write(true).create_new(true).open(&tmp);
+    let result = created.and_then(|mut file| {
+        let written = file.write_all(data).and_then(|_| file.sync_all()).and_then(|_| fs::rename(&tmp, out));
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        written
+    });
+    match &result {
+        Ok(()) => log::info!("saved {out:?}, {} bytes", data.len()),
+        Err(e) => log::error!("could not write {out:?}: {e}"),
     }
     result.map_err(fail)
 }
 
 pub fn check(target: &Path, manifest: &Path, threads: usize, job: &Job) -> Result<Report, String> {
-    job.reset();
     let start = Instant::now();
     let (root, single) = resolve(target)?;
     let read_err = |e: io::Error| format!("Could not read {}: {e}", manifest.display());
     let manifest_path = manifest.canonicalize().map_err(read_err)?;
+    let size = fs::metadata(&manifest_path).map_err(read_err)?.len();
+    if size > MAX_MANIFEST {
+        return Err(format!("{} is too big for a checksum file ({:.1} GB, the limit is 1 GB). Is it the right file?", manifest.display(), size as f64 / 1e9));
+    }
     let text = fs::read_to_string(&manifest_path).map_err(read_err)?;
     let is_b3 = manifest.extension().is_some_and(|e| e.eq_ignore_ascii_case("b3") || e.eq_ignore_ascii_case("blake3"));
-    let (algo, known) = parse(&text, if is_b3 { Algo::Blake3 } else { Algo::Sha256 })?;
+    let (algo, mut known) = parse(&text, if is_b3 { Algo::Blake3 } else { Algo::Sha256 })?;
+    // Plain lines do not name their algorithm. A wrong guess makes every file look changed, so say it is one.
+    let named = is_b3 || manifest.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("sha256"))
+        || text.lines().any(|l| l.trim_start_matches(['\u{feff}', '\\']).starts_with(algo.tag()));
+    let label = if named { algo.tag().into() } else { format!("{} assumed (if it is BLAKE3, rename the checksum file to .b3)", algo.tag()) };
+    log::debug!("checksum file has {} entries, {label}", known.len());
     if let Some(file) = single {
         let mut r = check_file(&root, &file, algo, &known, threads, job)?;
+        r.algo = label;
         r.bytes = job.bytes.load(Relaxed);
         r.secs = start.elapsed().as_secs_f64();
         return Ok(r);
     }
+    // `sha256sum * > sums` lists the still empty `sums` too. That entry can never match.
+    if relative(&root, &manifest_path).is_some_and(|own| known.remove(&own).is_some()) && known.is_empty() {
+        return Err("This checksum file lists only itself".into());
+    }
     let scan = scan(&root, Some(&manifest_path), job)?;
 
-    let mut r = Report { algo: algo.tag().into(), skipped: scan.skipped.len(), errors: scan.errors, ..Default::default() };
+    let mut r = Report { algo: label, skipped: scan.skipped.len(), errors: scan.errors, ..Default::default() };
     let present: HashSet<&str> = scan.files.iter().map(|f| f.path.as_str()).collect();
     let mut missing = Vec::new();
     for path in known.keys().filter(|p| !present.contains(p.as_str())) {
         // Not visible is not the same as gone: the folder above it may be unreadable.
-        let unreadable = |(e, _): &(String, String)| path == e || path.strip_prefix(e.as_str()).is_some_and(|rest| rest.starts_with('/'));
+        let unreadable = |(e, _): &(String, String)| e == "." || path == e || path.strip_prefix(e.as_str()).is_some_and(|rest| rest.starts_with('/'));
         if scan.skipped.contains(path) {
             r.changed.push(path.clone()); // was a regular file, now a link or special file
         } else if !r.errors.iter().any(unreadable) {
@@ -490,7 +559,7 @@ pub fn check(target: &Path, manifest: &Path, threads: usize, job: &Job) -> Resul
 /// `sub/a.txt` matches a picked `/any/where/sub/a.txt`. Only the longest match counts:
 /// falling back to a shorter one could pass a changed file as good.
 fn check_file(root: &Path, file: &Entry, algo: Algo, known: &BTreeMap<String, Hash>, threads: usize, job: &Job) -> Result<Report, String> {
-    let mut r = Report { algo: algo.tag().into(), ..Default::default() };
+    let mut r = Report::default();
     let full = root.join(&file.path);
     let listed = known.keys().filter(|k| full.ends_with(k)).max_by_key(|k| k.len());
     let name = file.path.clone();
@@ -628,6 +697,87 @@ mod tests {
         let r = r.unwrap();
         assert_eq!(r.errors.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["sub", "locked"]);
         assert_eq!((r.missing.len(), r.changed, r.skipped), (0, s(&["tolink"]), 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_picked_folder_is_not_all_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = Tmp::new("root");
+        let (dir, job, sums) = (t.dir(), Job::default(), t.0.join("sums"));
+        t.put("a", "a");
+        t.put("sub/b", "b");
+        save(&dir, &sums, Algo::Blake3, 0, &job).unwrap();
+        let mode = |m| fs::set_permissions(&dir, fs::Permissions::from_mode(m)).unwrap();
+        mode(0);
+        let (checked, hashed) = (check(&dir, &sums, 0, &job), hash(&dir, Algo::Blake3, 0, &job));
+        mode(0o755);
+        let r = checked.unwrap();
+        assert_eq!((r.ok, r.missing.len(), r.errors.len()), (0, 0, 1));
+        assert_eq!(r.errors[0].0, ".");
+        // The cause, not only that something failed.
+        let denied = io::Error::from_raw_os_error(13).to_string();
+        assert_eq!(r.errors[0].1, denied);
+        assert_eq!(hashed.err().unwrap(), format!("Could not read {}: {denied}", dir.display()));
+    }
+
+    #[test]
+    fn every_list_sent_to_the_ui_is_cut_but_keeps_its_total() {
+        let n = PREVIEW + 1;
+        let (one, two) = (vec![String::new(); n], vec![(String::new(), String::new()); n]);
+        let r = Report { matched: one.clone(), changed: one.clone(), missing: one.clone(), new: one, moved: two.clone(), errors: two.clone(), ..Default::default() };
+        let h = Hashed { algo: "", files: 0, preview: vec![], bytes: 0, errors: two, skipped: 0, secs: 0.0 };
+        let (r_json, h_json) = (serde_json::to_value(&r).unwrap(), serde_json::to_value(&h).unwrap());
+        for list in ["matched", "changed", "missing", "new", "moved", "errors"].map(|k| &r_json[k]).into_iter().chain([&h_json["errors"]]) {
+            assert_eq!((list["total"].as_u64(), list["lines"].as_array().map(Vec::len)), (Some(n as u64), Some(PREVIEW)));
+        }
+        assert_eq!(r.to_text(Path::new(""), Path::new("")).lines().filter(|l| l.starts_with("MISSING")).count(), n);
+    }
+
+    #[test]
+    fn says_when_the_algorithm_is_a_guess() {
+        let t = Tmp::new("guess");
+        let (dir, job) = (t.dir(), Job::default());
+        t.put("a", "a");
+        let (b3, sha) = (*blake3::hash(b"a").as_bytes(), sha2::Sha256::digest(b"a").into());
+        for (name, text, ok, guess) in [
+            ("p.txt", listing("a", &b3), 0, true),
+            ("p.b3", listing("a", &b3), 1, false),
+            ("q.txt", listing("a", &sha), 1, true),
+            ("SHA256SUMS", listing("a", &sha), 1, false),
+            ("tagged.txt", format_line(Algo::Blake3, "a", &b3), 1, false),
+        ] {
+            let sums = t.0.join(name);
+            fs::write(&sums, text).unwrap();
+            for target in [dir.clone(), dir.join("a")] {
+                let r = check(&target, &sums, 0, &job).unwrap();
+                assert_eq!((r.ok, r.algo.contains("assumed")), (ok, guess), "{name}: {}", r.algo);
+            }
+        }
+    }
+
+    #[test]
+    fn byte_order_mark_and_own_entry_are_ignored() {
+        let t = Tmp::new("own");
+        let (dir, job) = (t.dir(), Job::default());
+        t.put("a", "a");
+        let own = listing("sums.sha256", &sha2::Sha256::digest(b"").into());
+        t.put("sums.sha256", format!("\u{feff}{}\n{own}\n", listing("a", &sha2::Sha256::digest(b"a").into())));
+        let r = check(&dir, &dir.join("sums.sha256"), 0, &job).unwrap();
+        assert_eq!((r.ok, r.missing.len(), r.new.len(), r.changed.len()), (1, 0, 0, 0));
+        // Nothing left to compare must not count as passed.
+        t.put("sums.sha256", own);
+        assert!(check(&dir, &dir.join("sums.sha256"), 0, &job).is_err());
+    }
+
+    #[test]
+    fn huge_checksum_file_is_refused_unread() {
+        let t = Tmp::new("huge");
+        t.put("a", "a");
+        let video = t.0.join("video.mp4");
+        File::create(&video).unwrap().set_len(MAX_MANIFEST + 1).unwrap(); // takes no disk space
+        let error = check(&t.dir(), &video, 0, &Job::default()).unwrap_err();
+        assert!(error.contains("too big for a checksum file"), "{error}");
     }
 
     #[test]

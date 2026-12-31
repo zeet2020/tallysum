@@ -23,7 +23,8 @@
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body {
-  margin: 0; height: 100vh; display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr);
+  /* in a low window with the log open the page scrolls, instead of squeezing the results to nothing */
+  margin: 0; height: 100vh; display: grid; grid-template: auto minmax(360px, 1fr) auto / minmax(0, 1fr);
   background: var(--desk); color: var(--ink); font: 15px/1.45 Hyperlegible, system-ui, sans-serif;
 }
 h2, h3, p { margin: 0; }
@@ -71,7 +72,7 @@ form > label { font-weight: 700; }
 .options input { accent-color: var(--green); width: 16px; height: 16px; margin: 0; flex: none; }
 
 /* paper */
-main { background: var(--paper); display: flex; flex-direction: column; min-height: 0; }
+main { background: var(--paper); display: flex; flex-direction: column; min-height: 0; overflow: auto; }
 .busy { padding: 22px 24px; display: grid; grid-template-columns: auto 1fr auto; gap: 6px 16px; align-items: center; align-content: start; }
 .percent, .verdict h2 { font-size: 27px; line-height: 1.2; font-weight: 700; letter-spacing: -.01em; }
 .percent { min-width: 2.6em; }
@@ -118,6 +119,16 @@ pre:focus-visible { outline-offset: -2px; }
 footer { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 24px; border-top: 1px solid var(--line); }
 footer p { color: var(--dim); min-width: 0; overflow-wrap: anywhere; }
 footer button { flex: none; }
+
+/* log panel */
+#log { border-top: 1px solid var(--line); min-width: 0; }
+#log summary { padding: 7px 24px; font-weight: 600; color: var(--dim); cursor: pointer; }
+#log summary:hover { color: var(--green); }
+#log summary:focus-visible { outline-offset: -3px; }
+#log div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 20px; padding: 0 24px 8px; }
+#log div > small { min-width: 0; overflow-wrap: anywhere; user-select: text; }
+#log input { accent-color: var(--green); margin: 0 4px 0 0; vertical-align: -1px; }
+#log pre { height: 20vh; min-height: 100px; padding: 6px 24px; border: 0; border-top: 1px solid var(--line); background: var(--paper); font-size: 12px; line-height: 18px; }
 
 @media (prefers-reduced-motion: no-preference) {
   .lists section { animation: print .3s steps(6) both; }
